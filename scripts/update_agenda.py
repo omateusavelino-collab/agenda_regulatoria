@@ -7,7 +7,7 @@ Resiliente a republicacao do painel: a cada execucao
   3. escolhe automaticamente a tabela da agenda mais recente (ex.: 2026-2027 -> proximo ciclo).
 O formato do JSON de saida nao mudou (so foram acrescentados campos novos).
 """
-import base64, json, re, sys, time, uuid, urllib.request, urllib.error
+import base64, gzip, json, re, sys, time, uuid, zlib, urllib.request, urllib.error
 from pathlib import Path
 from datetime import datetime, timezone
 HERE=Path(__file__).resolve().parent
@@ -20,9 +20,22 @@ TABLE_RE=re.compile(r'^Agenda Regulat[óo]ria\s+(\d{4})(?:\s*[-–]\s*(\d{4}))?$
 
 def log(*a): print(*a, file=sys.stderr, flush=True)
 
+def decode_body(raw, encoding=''):
+    """Descomprime gzip/deflate (pelo header ou pela assinatura dos bytes) e devolve texto utf-8."""
+    enc=(encoding or '').lower()
+    try:
+      if 'gzip' in enc or raw[:2]==b'\x1f\x8b': raw=gzip.decompress(raw)
+      elif 'deflate' in enc:
+        try: raw=zlib.decompress(raw)
+        except zlib.error: raw=zlib.decompress(raw,-zlib.MAX_WBITS)
+    except Exception as e:
+      log(f"AVISO: falha ao descomprimir resposta ({e}).")
+    return raw.decode('utf-8-sig')
+
 def call(url, method='GET', payload=None, key=None, retries=3):
     headers={
       'User-Agent':UA, 'Accept':'application/json, text/plain, */*',
+      'Accept-Encoding':'gzip, deflate',
       'Origin':'https://app.powerbi.com','Referer':'https://app.powerbi.com/',
       'ActivityId':str(uuid.uuid4()),'RequestId':str(uuid.uuid4()),
       'X-PowerBI-ResourceKey':key or CFG['resource_key']
@@ -36,7 +49,7 @@ def call(url, method='GET', payload=None, key=None, retries=3):
     for attempt in range(1,retries+1):
       try:
         with urllib.request.urlopen(req,timeout=90) as r:
-          return json.loads(r.read().decode('utf-8'))
+          return json.loads(decode_body(r.read(), r.headers.get('Content-Encoding')))
       except urllib.error.HTTPError as e:
         body=e.read().decode('utf-8','replace')[:500]
         log(f"HTTP {e.code} em {method} {url.split('?')[0]} (tentativa {attempt}/{retries}). "
@@ -52,8 +65,8 @@ def call(url, method='GET', payload=None, key=None, retries=3):
 def discover_link():
     """Devolve (resource_key, url) do iframe do Power BI na pagina, ou None."""
     try:
-      req=urllib.request.Request(CFG['page_api'],headers={'User-Agent':UA,'Accept':'application/json'})
-      with urllib.request.urlopen(req,timeout=60) as r: txt=r.read().decode('utf-8','replace')
+      req=urllib.request.Request(CFG['page_api'],headers={'User-Agent':UA,'Accept':'application/json','Accept-Encoding':'gzip, deflate'})
+      with urllib.request.urlopen(req,timeout=60) as r: txt=decode_body(r.read(), r.headers.get('Content-Encoding'))
     except Exception as e:
       log(f"AVISO: nao consegui ler a pagina do gov.br ({e}); uso o link do agenda_config.json."); return None
     for m in PBI_RE.finditer(txt):
